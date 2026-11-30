@@ -1,9 +1,17 @@
-"""FastAPI application: show setup, per-mic backup issuance, neighbour borrow."""
+"""FastAPI application: show setup, per-mic backup issuance, neighbour borrow.
+
+Concurrency: every request transaction runs as BEGIN IMMEDIATE (see
+app.db), so the read-check-write sections below execute one at a time even
+when several processes share the same SQLite file. Concurrent requests
+therefore always produce a result that some serial, one-by-one processing
+order would also have produced.
+"""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import allocation
@@ -262,7 +270,31 @@ def claim_backup(
     chosen = options[0]  # deterministic: lowest compliant kHz
     claim = Claim(show_id=show.id, mic=payload.mic, frequency_khz=chosen, order=len(claims) + 1)
     db.add(claim)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Backstop for the (show_id, mic) unique constraint: with serialized
+        # transactions this is unreachable, but if a duplicate insert is ever
+        # rejected the mic must still get its original receipt back, not a 500.
+        db.rollback()
+        existing = (
+            db.query(Claim)
+            .filter(Claim.show_id == show.id, Claim.mic == payload.mic)
+            .one_or_none()
+        )
+        if existing is None:
+            raise
+        claims2, _, remaining2, active2 = _state(show, db)
+        return ClaimOut(
+            receipt_id=existing.id,
+            show_id=show.id,
+            mic=existing.mic,
+            frequency_khz=existing.frequency_khz,
+            order=existing.order,
+            reused=True,
+            remaining_reserve=remaining2,
+            active=_active_payload(active2),
+        )
     db.refresh(claim)
 
     claims2, _, remaining2, active2 = _state(show, db)

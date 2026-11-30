@@ -33,6 +33,22 @@
 签发策略为确定性的**最低合规 kHz**（候选按升序取第一个通过校验的频点），便于
 重放与对账。
 
+## 并发语义
+
+领频/借频都是"读状态 → 校验 → 写入"的临界区。所有请求事务以
+`BEGIN IMMEDIATE` 开启（见 `app/db.py`）：事务一开始就取得 SQLite **文件级
+写锁**，配合 `busy_timeout = 30s` 让并发写者排队等待而不是报
+`database is locked`；WAL 模式下读操作不被写操作阻塞。因此同一场的并发请求，
+其结果必然等价于某种**逐笔办理**的顺序（可串行化），多线程、多进程
+（`uvicorn --workers N` 或多容器挂载同一 SQLite 卷）下都一样成立：
+
+- 借频先提交，领频就从剩余预留频点里选；第二张领频回执先签发，这笔借频即被
+  拒（窗口已关），不会发出同一个频点；
+- 两笔借频按**已借出记录累计核查**：单独借都可行、一起借会借光某支话筒备频
+  时，后提交的那笔被拒，响应给出 `reason` 和缺频筒号 `shortfall_mics`；
+- 同一话筒并发重报只产生一张回执（`(show_id, mic)` 唯一约束兜底，冲突时重取
+  原回执而非报错），服务重启后凭原回执号重取（数据在 SQLite 卷上持久化）。
+
 ## 本地运行
 
 ```bash
@@ -58,6 +74,15 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+- `tests/test_api.py`：15 项端到端功能测试；
+- `tests/test_concurrency.py`：进程内并发测试（同筒重报、领频/借频抢点、两笔
+  借频累计核查、借频窗口、重启重取），并发结果对照两种逐笔办理的重放；
+- `tests/test_multiprocess.py`：多进程并发测试（两个 uvicorn 进程共用一个
+  SQLite 文件，覆盖同样的竞态与重启场景）。
+
+`demo.sh` 演示基本流程；`demo_concurrency.sh` 对运行中的服务演示上述三种并发
+情形（`BASE=http://127.0.0.1:8000 bash demo_concurrency.sh`）。
+
 ## 目录
 
 ```
@@ -66,8 +91,10 @@ app/
   models.py       # SQLAlchemy 模型：shows / claims / borrows
   schemas.py      # Pydantic 请求/响应模型与入参校验
   main.py         # FastAPI 路由与领频/借频运行时逻辑
-  db.py           # SQLite engine/session
-tests/test_api.py # 15 项端到端测试
+  db.py           # SQLite engine/session（BEGIN IMMEDIATE + busy_timeout + WAL）
+tests/test_api.py          # 15 项端到端功能测试
+tests/test_concurrency.py  # 进程内并发测试
+tests/test_multiprocess.py # 多进程共享 SQLite 卷并发测试
 docker-compose.yml / Dockerfile
 ```
 
